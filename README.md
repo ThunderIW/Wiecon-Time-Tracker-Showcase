@@ -20,8 +20,8 @@
 | **What it is** | A Windows desktop app that turns a punch clock's raw export into the monthly hours-worked figures Wiecon Consultants Taiwan files with the government |
 | **Who uses it** | The office secretary, every month. The monthly report went from 1 h 20 min to 20 min |
 | **Timeline** | 14 releases in 8 weeks, from 0.1.2 on 6 August 2026 to 0.9.0 on 1 October 2026 |
-| **Scale** | About 3,400 lines of Python in three packages, a three-table SQLite schema, four kinds of PDF report |
-| **Stack** | Python 3.13 · NiceGUI · SQLModel over SQLite · pendulum · fpdf2 · LangChain with Gemini · PyInstaller |
+| **Scale** | About 3,400 lines of Python in three packages, a three-table PostgreSQL schema, four kinds of PDF report, 56 automated tests |
+| **Stack** | Python 3.13 · NiceGUI · SQLModel over PostgreSQL 17 (Docker on a NAS) · pendulum · fpdf2 · LangChain with Gemini · PyInstaller · pytest and GitHub Actions |
 
 Built by [**@ThunderIW**](https://github.com/ThunderIW).
 
@@ -30,7 +30,8 @@ Built by [**@ThunderIW**](https://github.com/ThunderIW).
 - **Bare timestamps into working days.** The punch clock records a time and nothing else: no in/out flag. The app groups each employee's punches by day and measures from first to last, so a stray midday punch can't split one day into two. [See it on sample data →](#06-example-workflow-getting-monthly-hourly-report)
 - **One query layer for everything.** The screen and the AI assistant both read through a single class, `InteractWithDatabase`, so they can never quote different numbers. [Architecture →](#04-architecture)
 - **An AI assistant that can't invent figures.** A supervisor agent hands each question to two tool-calling specialists, whose prompts forbid stating any number they haven't fetched through a read-only database tool. [AI assistant →](#ai-assistant)
-- **Integrity enforced by the database.** Foreign keys are switched on for every SQLite connection, so punches for unknown badge numbers are rejected and removing an employee cascades to their punches.
+- **One shared database, not one per PC.** The data moved from a local SQLite file to a PostgreSQL server in Docker on the office NAS, so every computer sees the same records. Foreign keys reject punches for unknown badge numbers, and removing an employee cascades to their punches. [Back end →](#back-end)
+- **Tested on every pull request.** 56 pytest tests run on GitHub Actions against a throwaway PostgreSQL server: every database query, the attendance import, the PDF timesheets, and the page itself through NiceGUI's simulated user. They caught two migration bugs before release: punch times shifted 8 hours by the server's time zone, and monthly averages PostgreSQL refused to store.
 - **Shipped like a product.** A single Windows executable built with PyInstaller, a release-notes PDF with every version, a step-by-step user guide and a two-minute promo video.
 
 <br>
@@ -116,17 +117,17 @@ A UI interface that lets users delete unwanted attendance data or resigned emplo
 
 ## 04. Architecture
 
-![NiceGUI](https://img.shields.io/badge/front_end-NiceGUI-2f6fd0?style=flat-square) ![SQLModel](https://img.shields.io/badge/ORM-SQLModel-16235c?style=flat-square) ![SQLite](https://img.shields.io/badge/store-SQLite-0b1437?style=flat-square) ![LangChain](https://img.shields.io/badge/assistant-LangChain-7c3aed?style=flat-square) [![fpdf2](https://img.shields.io/badge/reports-fpdf2_and_pypdf-0f766e?style=flat-square)](https://py-pdf.github.io/fpdf2/)
+![NiceGUI](https://img.shields.io/badge/front_end-NiceGUI-2f6fd0?style=flat-square) ![SQLModel](https://img.shields.io/badge/ORM-SQLModel-16235c?style=flat-square) ![PostgreSQL](https://img.shields.io/badge/store-PostgreSQL-0b1437?style=flat-square) ![LangChain](https://img.shields.io/badge/assistant-LangChain-7c3aed?style=flat-square) [![fpdf2](https://img.shields.io/badge/reports-fpdf2_and_pypdf-0f766e?style=flat-square)](https://py-pdf.github.io/fpdf2/)
 
-A NiceGUI front end over a SQLite database accessed through SQLModel ([SQLAlchemy](https://www.sqlalchemy.org/)), on Python 3.13.
+A NiceGUI front end over a shared [PostgreSQL](https://www.postgresql.org/) database accessed through SQLModel ([SQLAlchemy](https://www.sqlalchemy.org/)), on Python 3.13. The database runs in Docker on the office NAS, so every PC running the app sees the same data.
 
 <div align="center">
 <img src="docs/diagrams/06-techstack.png" alt="Tech stack: NiceGUI UI, pywebview native window, SQLModel over SQLite, fpdf2 PDF export, pendulum dates, PyInstaller packaging, uv for env and deps, Python 3.13 or newer." width="880">
 </div>
 
-![A punch file is uploaded in main.py, parsed by _process_attendance_rows and written through InteractWithDatabase into attendance.db; the table and chart, the PDF builders and the AI assistant (a supervisor and two specialist agents on Gemini, reaching the data only through read-only query tools) all read it back through the same InteractWithDatabase layer](docs/diagrams/architecture.svg)
+![A punch file is uploaded in main.py, parsed by _process_attendance_rows and written through InteractWithDatabase into the shared PostgreSQL database wiecon-time-tracker-db; the table and chart, the PDF builders and the AI assistant (a supervisor and two specialist agents on Gemini, reaching the data only through read-only query tools) all read it back through the same InteractWithDatabase layer](docs/diagrams/architecture.svg)
 
-<sub>Everything reaches <code>attendance.db</code> through one query layer, <code>InteractWithDatabase</code>, which is why the screen, the PDFs and the assistant can never quote different numbers. The assistant's agents reach it only through read-only tools.</sub>
+<sub>Everything reaches the database, <code>wiecon-time-tracker-db</code>, through one query layer, <code>InteractWithDatabase</code>, which is why the screen, the PDFs and the assistant can never quote different numbers. The assistant's agents reach it only through read-only tools.</sub>
 
 ### Front end
 
@@ -140,9 +141,9 @@ Run normally it serves in the browser over [uvicorn](https://www.uvicorn.org/); 
 
 ### Back end
 
-![SQLite · SQLModel · one query layer](https://img.shields.io/badge/SQLite%20%C2%B7%20SQLModel%20%C2%B7%20one%20query%20layer-16235c?style=flat-square)
+![PostgreSQL · SQLModel · one query layer](https://img.shields.io/badge/PostgreSQL%20%C2%B7%20SQLModel%20%C2%B7%20one%20query%20layer-16235c?style=flat-square)
 
-The backend uses SQLite, with SQLModel providing the schema definition and query interface. Tables are declared as SQLModel classes in `Database/create_database.py` and initialized on import, so no migration step is required. Every query the program runs goes through a single dedicated Python class, `InteractWithDatabase` in `Database/QueryDatabase.py`, and both the UI and the AI assistant share it. This eliminates any chance of the two diverging — they are always reading the same numbers from the same database.
+The backend uses PostgreSQL 17, running in Docker on the office NAS, with SQLModel providing the schema definition and query interface. `SetupDatabase` in `Database/create_database.py` builds the connection from `.env`, checks the server answers, and creates any missing tables on startup, so no migration step is required. Every query opens its own short session, because imports and PDF exports run in background threads. If the server can't be reached, the app shows a "Can't connect to the database" page with the reason instead of crashing. Every query the program runs goes through a single dedicated Python class, `InteractWithDatabase` in `Database/QueryDatabase.py`, and both the UI and the AI assistant share it. This eliminates any chance of the two diverging — they are always reading the same numbers from the same database.
 
 
 Each row's date and time are read from the uploaded plain text and parsed with [pendulum](https://pendulum.eustace.io/), so `05/01/26 08:57:00` becomes `05 January 2026` and `08:57 AM`, both on screen and in the exported PDFs.
@@ -153,7 +154,7 @@ Each row's date and time are read from the uploaded plain text and parsed with [
 </div>
 
 > [!NOTE]
-> `PRAGMA foreign_keys=ON` is set on every connection. SQLite leaves foreign keys unenforced by default, and both the cascade from an employee to their punches and the rejection of punches for unknown badge numbers depend on it.
+> Punch times are stored exactly as the punch clock wrote them, without a time zone. pendulum marks parsed times as UTC, and PostgreSQL would otherwise convert them to the server's time zone (Asia/Taipei) and move every punch 8 hours later.
 
 ### AI assistant
 
@@ -161,7 +162,7 @@ Each row's date and time are read from the uploaded plain text and parsed with [
 
 A multi-agent system built with [LangChain](https://www.langchain.com/)'s `create_agent` and [Google's Gemini](https://ai.google.dev/gemini-api/docs). It answers natural-language questions about employee attendance using a supervisor and two specialist agents, all running on the same model:
 
-![One question to the assistant: the chat sends it to the supervisor, which asks Gemini which specialist to use and hands it to Attendance_agent; that agent asks Gemini which tool to call, the read-only hours tool reads attendance.db, and the hours come back up, or no record when there is none, before the supervisor streams the answer into the chat](docs/diagrams/ai-question.svg)
+![One question to the assistant: the chat sends it to the supervisor, which asks Gemini which specialist to use and hands it to Attendance_agent; that agent asks Gemini which tool to call, the read-only hours tool reads the database, and the hours come back up, or no record when there is none, before the supervisor streams the answer into the chat](docs/diagrams/ai-question.svg)
 
 <sub>One question, in order. Gemini only picks the agent and the tool; the hours come from the database through a read-only tool, and a missing day comes back as "no record", never as a guess. <code>hours_agent</code> answers its questions the same way.</sub>
 
